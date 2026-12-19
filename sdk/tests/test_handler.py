@@ -200,3 +200,27 @@ def test_extract_model_from_invocation_params() -> None:
 
 def test_extract_model_fallback_unknown() -> None:
     assert _extract_model({}, {}) == "unknown"
+
+
+def test_handler_scrubs_prompt_pii(handler: LlmObsCallbackHandler, exporter: InMemorySpanExporter) -> None:
+    run_id = uuid4()
+    handler.on_llm_start(_openai_serialized(), ["mail a@b.co"], run_id=run_id)
+    handler.on_llm_end(_llm_result(text="call +91-9876543210"), run_id=run_id)
+
+    span = exporter.get_finished_spans()[0]
+    assert span.attributes[attrs.LLM_OBS_PROMPT] == "mail [REDACTED_EMAIL]"
+    assert span.attributes[attrs.LLM_OBS_COMPLETION] == "call [REDACTED_PHONE]"
+
+
+def test_handler_scrubs_exception_pii(handler: LlmObsCallbackHandler, exporter: InMemorySpanExporter) -> None:
+    run_id = uuid4()
+    handler.on_llm_start(_openai_serialized(), ["hi"], run_id=run_id)
+    handler.on_llm_error(RuntimeError("boom for a@b.co +91-9876543210"), run_id=run_id)
+
+    span = exporter.get_finished_spans()[0]
+    dumped = repr(span.status.description) + repr(
+        [dict(event.attributes or {}) for event in span.events]
+    )
+    assert "a@b.co" not in dumped
+    assert "9876543210" not in dumped
+    assert "[REDACTED_EMAIL]" in dumped
