@@ -68,3 +68,64 @@ def test_stage_durations_recorded(client, metric_points):
         if p.attributes["route"] == "/rag"
     }
     assert {"retrieve", "prompt", "inference"} <= stages
+
+
+import httpx  # noqa: E402
+import pytest  # noqa: E402
+
+
+
+@pytest.fixture
+def inproc_mcp(monkeypatch):
+    """Serve MCP_BASE_URL from the app itself, in-process (TestClient has no real socket)."""
+    real_client = httpx.AsyncClient
+
+    def factory(*args, **kwargs):
+        kwargs.pop("transport", None)
+        return real_client(*args, transport=httpx.ASGITransport(app=app), **kwargs)
+
+    monkeypatch.setattr(server.httpx, "AsyncClient", factory)
+
+
+def test_agent_single_connected_trace(client, spans, inproc_mcp):
+    response = client.post("/agent", json={"question": "What is included in the Pro pricing plan?"})
+    assert response.status_code == 200
+
+    finished = spans.get_finished_spans()
+    assert len({s.context.trace_id for s in finished}) == 1
+    by_name = {s.name: s for s in finished}
+    client_span = by_name["mcp.tool lookup_pricing"]
+    server_span = by_name["POST /mcp/tools/lookup_pricing"]
+    assert "mcp.tool.execute lookup_pricing" in by_name
+    assert server_span.parent.span_id == client_span.context.span_id
+    assert client_span.start_time < by_name["chat mock"].start_time  # tool before inference
+
+
+def test_mcp_retry_loop_detected_as_duplicates(client, spans, inproc_mcp):
+    client.post("/admin/chaos", json={"profile": "mcp_retry_loop"})
+    spans.clear()
+    client.post("/agent", json={"question": "Can I get a refund for my recent purchase?"})
+
+    calls = [s for s in spans.get_finished_spans() if s.name.startswith("mcp.tool lookup")]
+    assert len(calls) == 3
+    assert len({s.attributes["mcp.call.fingerprint"] for s in calls}) == 1
+    handler = next(s for s in spans.get_finished_spans() if s.name == "customer_support.agent")
+    assert handler.attributes["mcp.calls"] == 3
+    assert handler.attributes["mcp.duplicate_calls"] == 2
+
+
+def test_ticket_email_not_on_spans(client, spans, inproc_mcp):
+    client.post(
+        "/agent",
+        json={"question": "I need help escalating my support ticket.", "customer_email": "sam.wilson@example.com"},
+    )
+    assert "sam.wilson@example.com" not in _dump(spans)
+
+
+@pytest.mark.parametrize("question", traffic.QUESTIONS)
+@pytest.mark.parametrize("with_pii", [False, True])
+def test_traffic_questions_are_healthy_on_agent(client, spans, inproc_mcp, question, with_pii):
+    asked = question + (traffic.PII_SUFFIX if with_pii else "")
+    assert client.post("/agent", json={"question": asked}).status_code == 200
+    handler = next(s for s in spans.get_finished_spans() if s.name == "customer_support.agent")
+    assert handler.attributes["llm_obs.answer.outcome"] == "ok"

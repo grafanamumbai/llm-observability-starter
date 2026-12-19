@@ -4,13 +4,39 @@
 These endpoints simulate a separate tool service. The agent will call
 them over HTTP so attendees can implement traceparent propagation.
 """
+import functools
 import uuid
 from typing import Any
 
 from fastapi import APIRouter
+from opentelemetry import trace
 from pydantic import BaseModel, Field
 
 router = APIRouter(prefix="/mcp/tools", tags=["MCP Tools"])
+
+# The FastAPI server span for each request is already parented to the caller's
+# span through the W3C traceparent header; this adds the tool's own work under it.
+# Tool inputs (customer email, issue text) are never recorded.
+tracer = trace.get_tracer("customer-support-mcp-tools")
+
+
+def traced_tool(name: str):
+    def decorate(func):
+        @functools.wraps(func)
+        async def wrapper(request):
+            with tracer.start_as_current_span(f"mcp.tool.execute {name}"):
+                return _executed(name, await func(request))
+
+        return wrapper
+
+    return decorate
+
+
+def _executed(name: str, result: dict[str, Any]) -> dict[str, Any]:
+    span = trace.get_current_span()
+    span.set_attribute("mcp.tool.name", name)
+    span.set_attribute("mcp.tool.result.found", bool(result.get("found", result.get("created"))))
+    return result
 
 
 # -------------------------------------------------------------------
@@ -80,6 +106,7 @@ class TicketRequest(BaseModel):
 
 
 @router.post("/lookup_policy")
+@traced_tool("lookup_policy")
 async def lookup_policy(request: PolicyRequest) -> dict[str, Any]:
     """Look up a Customer Support policy."""
     topic = request.topic.lower().strip()
@@ -95,6 +122,7 @@ async def lookup_policy(request: PolicyRequest) -> dict[str, Any]:
 
 
 @router.post("/lookup_pricing")
+@traced_tool("lookup_pricing")
 async def lookup_pricing(request: PricingRequest) -> dict[str, Any]:
     """Look up a subscription plan."""
     tier = request.tier.lower().strip()
@@ -111,6 +139,7 @@ async def lookup_pricing(request: PricingRequest) -> dict[str, Any]:
 
 
 @router.post("/create_ticket")
+@traced_tool("create_ticket")
 async def create_ticket(request: TicketRequest) -> dict[str, Any]:
     """Create a simulated support ticket."""
 

@@ -1,5 +1,7 @@
 
 import asyncio
+import hashlib
+import json
 import os
 import re
 import time
@@ -12,8 +14,8 @@ import httpx
 from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 
-from opentelemetry import trace
-from opentelemetry.trace import Span, SpanKind
+from opentelemetry import propagate, trace
+from opentelemetry.trace import Span, SpanKind, Status, StatusCode
 from llm_obs import attributes as attrs
 from llm_obs import compute_cost, configure, record_exception_redacted, redact
 from llm_obs.pricing import usd_to_inr
@@ -23,6 +25,8 @@ from .observe import (
     RequestObservation,
     observe_request,
     record_inference,
+    record_mcp_call,
+    record_mcp_duplicate,
     record_retrieval,
     record_stage,
 )
@@ -385,15 +389,21 @@ async def infer(
 # Pipeline stage 4: Execute MCP tool
 # ---------------------------------------------------------
 
+def mcp_fingerprint(tool_name: str, payload: dict[str, Any]) -> str:
+    """Stable identity of a tool call; identical repeats within a request are a loop."""
+    raw = tool_name + json.dumps(payload, sort_keys=True, default=str)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
 async def execute_mcp_tool(
     tool_name: str,
     payload: dict[str, Any],
     incoming_traceparent: str | None = None,
+    *,
+    attempt: int = 1,
+    route: str = "/agent",
 ) -> dict[str, Any]:
-    """Call the local MCP-style HTTP tool router."""
-
-    # TODO(attendee): Propagate traceparent across this HTTP boundary.
-    # TODO(attendee): Add a span for the outbound MCP tool call.
+    """Call the local MCP-style HTTP tool router, propagating W3C trace context."""
 
     allowed_tools = {
         "lookup_policy",
@@ -404,10 +414,29 @@ async def execute_mcp_tool(
     if tool_name not in allowed_tools:
         raise HTTPException(status_code=400, detail="Unknown MCP tool")
 
-    url = f"{MCP_BASE_URL}/mcp/tools/{tool_name}"
+    path = f"/mcp/tools/{tool_name}"
+    started = time.perf_counter()
+    with pipeline_span(f"mcp.tool {tool_name}", kind=SpanKind.CLIENT) as span:
+        span.set_attributes(
+            {
+                attrs.MCP_TOOL_NAME: tool_name,
+                attrs.MCP_ATTEMPT: attempt,
+                attrs.MCP_FINGERPRINT: mcp_fingerprint(tool_name, payload),
+                "http.request.method": "POST",
+                "url.path": path,
+            }
+        )
+        headers: dict[str, str] = {}
+        propagate.inject(headers)  # traceparent of this client span
 
-    async with httpx.AsyncClient(timeout=10) as client:
-        response = await client.post(url, json=payload)
+        async with httpx.AsyncClient(timeout=10) as client:
+            response = await client.post(f"{MCP_BASE_URL}{path}", json=payload, headers=headers)
+
+        span.set_attribute("http.response.status_code", response.status_code)
+        record_mcp_call(tool_name, response.status_code)
+        if response.is_error:
+            span.set_status(Status(StatusCode.ERROR, f"HTTP {response.status_code}"))
+    record_stage(route, "mcp", time.perf_counter() - started)
 
     if response.is_error:
         raise HTTPException(
@@ -416,6 +445,22 @@ async def execute_mcp_tool(
         )
 
     return response.json()
+
+
+def summarize_tool_result(tool_name: str, result: dict[str, Any] | None) -> str:
+    """Short, PII-free tool context for the prompt (never echoes the customer's email)."""
+    if not result:
+        return f"{tool_name}: no result"
+    if tool_name == "lookup_pricing" and result.get("found"):
+        price = result.get("monthly_price")
+        price_text = f"${price} per month" if price is not None else "custom pricing"
+        features = ", ".join(result.get("features", []))
+        return redact(f"{result.get('name')} plan: {price_text} ({features})")
+    if tool_name == "create_ticket" and result.get("created"):
+        return f"Ticket {result.get('ticket_id')} created, status {result.get('status')}"
+    if result.get("found"):
+        return redact(f"{result.get('title')}: {result.get('content')}")
+    return redact(f"{tool_name}: {result.get('message', 'no match')}")
 
 
 # ---------------------------------------------------------
@@ -691,23 +736,35 @@ async def agent(
 
         question = redact(request.question)
         documents, top_score = await traced_retrieve(question, "/agent")
-        observe_documents(obs, documents, top_score)
-
-        prompt = traced_build_prompt(question, documents, version, "/agent")
-        result = await traced_infer(prompt, version, "/agent")
 
         tool_name, tool_payload = choose_tool(request)
         obs.tool_name = tool_name
         tool_result = None
         retry_count = 3 if ACTIVE_CHAOS_PROFILE == "mcp_retry_loop" else 1
+        seen: set[str] = set()
 
-        for _ in range(retry_count):
+        for attempt in range(1, retry_count + 1):
+            fingerprint = mcp_fingerprint(tool_name, tool_payload)
+            if fingerprint in seen:
+                obs.mcp_duplicate_calls += 1
+                record_mcp_duplicate(tool_name)
+            seen.add(fingerprint)
             tool_result = await execute_mcp_tool(
                 tool_name,
                 tool_payload,
                 incoming_traceparent=traceparent,
+                attempt=attempt,
             )
-        obs.mcp_calls = retry_count
+            obs.mcp_calls = attempt
+
+        tool_context = summarize_tool_result(tool_name, tool_result)
+        observe_documents(obs, documents, top_score)
+        obs.context.append(tool_context)
+
+        prompt = traced_build_prompt(
+            question, documents, version, "/agent", tool_context=tool_context
+        )
+        result = await traced_infer(prompt, version, "/agent")
 
         apply_answer_faults(result)
         observe_result(obs, result)
