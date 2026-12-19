@@ -1,6 +1,5 @@
 
 import asyncio
-import hashlib
 import os
 import re
 import time
@@ -16,6 +15,7 @@ from opentelemetry import trace
 from llm_obs import configure
 
 from .mcp_tools import router as mcp_router
+from .quality import stems
 
 
 # ---------------------------------------------------------
@@ -108,76 +108,72 @@ VALID_CHAOS_PROFILES = {
     "v2_regression",
 }
 
-def fake_embedding(text: str, dimensions: int = 128) -> list[float]:
-    """Generate a deterministic local embedding for offline retrieval."""
+def relevance_score(question: str, document: dict[str, str]) -> float:
+    """Lexical relevance of a document to a question, in [0, 1].
 
-    vector = [0.0] * dimensions
-
-    for word in re.findall(r"\w+", text.lower()):
-        digest = hashlib.sha256(word.encode("utf-8")).digest()
-        index = int.from_bytes(digest[:4], "big") % dimensions
-
-        # Use the final digest bit to determine the direction.
-        value = 1.0 if digest[4] % 2 == 0 else -1.0
-        vector[index] += value
-
-    # Normalize the vector.
-    magnitude = sum(value * value for value in vector) ** 0.5
-
-    if magnitude:
-        vector = [value / magnitude for value in vector]
-
-    return vector
-
-def cosine_similarity(
-    vector_a: list[float],
-    vector_b: list[float],
-) -> float:
-    """Calculate cosine similarity between two vectors."""
-
-    return sum(
-        a * b for a, b in zip(vector_a, vector_b)
+    Each question stem found in the document counts once, or twice when it is in
+    the title; 1.0 means every question stem appears in the title.
+    """
+    question_stems = stems(question)
+    if not question_stems:
+        return 0.0
+    title_stems = stems(document["title"])
+    body_stems = stems(document["content"])
+    weight = sum(
+        2 if stem in title_stems else 1 if stem in body_stems else 0
+        for stem in question_stems
     )
+    return weight / (2 * len(question_stems))
+
 
 # ---------------------------------------------------------
 # Pipeline stage 1: Retrieve
 # ---------------------------------------------------------
 
-async def retrieve(question: str) -> list[dict[str, str]]:
-    """Retrieve relevant customer-support documents."""
+async def retrieve_with_score(question: str) -> tuple[list[dict[str, str]], float]:
+    """Retrieve relevant documents and the best similarity of the question to them.
 
-    # TODO(attendee): Add an OpenTelemetry span around retrieval.
-    # TODO(attendee): Record retrieval duration and result count.
+    The score is measured against whatever was actually returned, so a retrieval
+    fault that returns off-topic documents is visible as a low score.
+    """
 
     if ACTIVE_CHAOS_PROFILE == "slow_rag":
         await asyncio.sleep(2.1)
 
     if ACTIVE_CHAOS_PROFILE == "poor_retrieval":
-        return [
+        documents = [
             {
                 "id": "irrelevant-document",
                 "title": "Unrelated Information",
                 "content": "The weather forecast is sunny today.",
             }
         ]
+    else:
+        ranked = sorted(
+            ((relevance_score(question, document), document) for document in KNOWLEDGE_BASE),
+            key=lambda item: item[0],
+            reverse=True,
+        )
+        best = ranked[0][0]
+        # Keep the best document plus any close runner-up; never pad with weak matches.
+        documents = [
+            document
+            for score, document in ranked[:2]
+            if score > 0 and score >= 0.5 * best
+        ]
 
-    question_vector = fake_embedding(question)
-    scored_documents = []
+    top_score = max(
+        (relevance_score(question, document) for document in documents),
+        default=0.0,
+    )
+    return documents, top_score
 
-    for document in KNOWLEDGE_BASE:
-        document_text = f"{document['title']} {document['content']}"
-        document_vector = fake_embedding(document_text)
 
-        score = cosine_similarity(question_vector, document_vector)
-        scored_documents.append((score, document))
+async def retrieve(question: str) -> list[dict[str, str]]:
+    """Retrieve relevant customer-support documents."""
 
-    scored_documents.sort(key=lambda item: item[0], reverse=True)
-
-    return [
-        document
-        for score, document in scored_documents[:2]
-        if score > 0
-    ]
+    documents, _ = await retrieve_with_score(question)
+    return documents
 
 # ---------------------------------------------------------
 # Pipeline stage 2: Construct prompt
@@ -217,6 +213,65 @@ def construct_prompt(
     )
 
 
+# The mock "model" answers the customer's question from the supplied context,
+# like a real LLM would: it picks the topic the question asks about, then answers
+# only if the context covers that topic.
+_MOCK_TOPICS: tuple[tuple[tuple[str, ...], tuple[str, ...], str], ...] = (
+    (
+        ("refun",),
+        ("refund policy", "refund requests", "request a refund"),
+        "Refund requests can be submitted within 30 days of purchase. "
+        "Approved refunds are returned within 5-7 business days.",
+    ),
+    (
+        ("billi", "charg", "payme", "invoi", "dupli"),
+        ("billing",),
+        "Billing queries receive an initial response within 24 business hours. "
+        "Duplicate charges are high priority.",
+    ),
+    (
+        ("prici", "price", "plan", "cost", "tier"),
+        ("pricing", "per month"),
+        "Our Basic plan costs $19/month, Pro costs $49/month, "
+        "and Enterprise pricing is custom.",
+    ),
+    (
+        ("escal", "ticke", "urgen", "unres"),
+        ("escalat",),
+        "You can request ticket escalation if your issue remains unresolved. "
+        "Critical payment and account access issues should be marked urgent.",
+    ),
+)
+
+_NO_RELEVANT_INFO = (
+    "I could not find relevant information in the customer "
+    "support knowledge base to answer that question."
+)
+_NOT_ENOUGH_INFO = (
+    "I could not find enough information in the customer "
+    "support knowledge base to answer that question."
+)
+
+
+def mock_answer(prompt: str) -> str:
+    """Deterministic offline answer for a prompt built by construct_prompt()."""
+    context, marker, question = prompt.rpartition("Customer question:")
+    if not marker:
+        context = question = prompt
+    context_lower = context.lower()
+
+    # Irrelevant context must not produce a confident customer-support answer.
+    if "weather forecast" in context_lower:
+        return _NO_RELEVANT_INFO
+
+    question_stems = stems(question)
+    for keywords, context_markers, answer in _MOCK_TOPICS:
+        asked = any(stem.startswith(keywords) for stem in question_stems)
+        if asked and any(m in context_lower for m in context_markers):
+            return answer
+    return _NOT_ENOUGH_INFO
+
+
 # ---------------------------------------------------------
 # Pipeline stage 3: Infer
 # ---------------------------------------------------------
@@ -231,42 +286,7 @@ async def infer(
 
     
     if LLM_MODE == "mock":
-        prompt_lower = prompt.lower()
-
-        # Simulate poor retrieval: irrelevant context must not produce
-        # a confident customer-support answer.
-        if "weather forecast" in prompt_lower:
-            answer = (
-                "I could not find relevant information in the customer "
-                "support knowledge base to answer that question."
-            )
-        elif "refund" in prompt_lower and "refund policy" in prompt_lower:
-            answer = (
-                "Refund requests can be submitted within 30 days of "
-                "purchase. Approved refunds are returned within "
-                "5-7 business days."
-            )
-        elif "billing" in prompt_lower or "payment" in prompt_lower:
-            answer = (
-                "Billing queries receive an initial response within "
-                "24 business hours. Duplicate charges are high priority."
-            )
-        elif "pricing" in prompt_lower or "price" in prompt_lower:
-            answer = (
-                "Our Basic plan costs $19/month, Pro costs $49/month, "
-                "and Enterprise pricing is custom."
-            )
-        elif "escalat" in prompt_lower:
-            answer = (
-                "You can request ticket escalation if your issue "
-                "remains unresolved. Critical payment and account "
-                "access issues should be marked urgent."
-            )
-        else:
-            answer = (
-                "I could not find enough information in the customer "
-                "support knowledge base to answer that question."
-            )
+        answer = mock_answer(prompt)
 
         # Simulated time-to-first-token for offline observability exercises.
         simulated_ttft_ms = 120.0 if prompt_version == "v1" else 360.0

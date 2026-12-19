@@ -19,6 +19,11 @@ QUESTIONS = [
     "Can you explain your refund policy?",
 ]
 
+# Appended to some background questions so PII redaction is exercised continuously.
+PII_SUFFIX = (
+    " My email is alex.sharma@example.com, phone +91-9876543210, PAN ABCDE1234F."
+)
+
 CHAOS_PROFILES = [
     "slow_rag",
     "poor_retrieval",
