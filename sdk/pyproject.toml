@@ -12,6 +12,9 @@ dependencies = [
     "opentelemetry-sdk>=1.24.0",
     "opentelemetry-exporter-otlp-proto-grpc>=1.24.0",
     "langchain-core>=0.2.0",
+    "opentelemetry-instrumentation-fastapi>=0.67b1",
+    "opentelemetry-instrumentation-httpx>=0.67b1",
+    "opentelemetry-instrumentation-logging>=0.67b1",
 ]
 dev = [
     "pytest>=8.0",

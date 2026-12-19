@@ -13,7 +13,11 @@ from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 
 from opentelemetry import trace
-from llm_obs import configure
+from opentelemetry.trace import Span, Status, StatusCode
+
+from llm_obs import telemetry as T
+from llm_obs.pricing import compute_cost
+from llm_obs.telemetry import instrument_app, safe_attr, setup_telemetry
 
 from .mcp_tools import router as mcp_router
 
@@ -24,11 +28,34 @@ from .mcp_tools import router as mcp_router
 
 LLM_MODE = os.getenv("LLM_MODE", "mock").lower()
 MCP_BASE_URL = os.getenv("MCP_BASE_URL", "http://127.0.0.1:8000")
-OTLP_ENDPOINT = os.getenv("OTLP_ENDPOINT", "http://localhost:4317")
 
 ACTIVE_CHAOS_PROFILE: str | None = None
 
-tracer = trace.get_tracer("customer-support-demo")
+tracer, meter, logger = setup_telemetry("customer-support-demo")
+
+# Mock mode has no real price. Cost it as this model so v1-vs-v2 cost
+# regressions are visible in llm.cost_usd (pricing.py returns 0.0 for "mock").
+MOCK_PRICE_AS = os.getenv("MOCK_PRICE_AS", "gpt-4o-mini")
+
+
+def record_error(span: Span, exc: BaseException) -> None:
+    """Mark span ERROR with a redacted, truncated message (may contain prompt text)."""
+    msg = T.redact(str(exc))[:200]
+    span.set_status(Status(StatusCode.ERROR, msg))
+    span.add_event(
+        "exception",
+        {"exception.type": type(exc).__name__, "exception.message": msg},
+    )
+
+
+def reject_rate_limited(route: str) -> None:
+    """Simulated 429: mark the request span ERROR, then raise."""
+    exc = HTTPException(status_code=429, detail="Simulated rate limit")
+    span = trace.get_current_span()
+    span.set_attribute(T.LLM_ROUTE, route)
+    record_error(span, exc)
+    logger.warning("rate limited route=%s", route)
+    raise exc
 
 
 # ---------------------------------------------------------
@@ -143,25 +170,39 @@ def cosine_similarity(
 # Pipeline stage 1: Retrieve
 # ---------------------------------------------------------
 
-async def retrieve(question: str) -> list[dict[str, str]]:
-    """Retrieve relevant customer-support documents."""
+async def retrieve(question: str, route: str = "/rag") -> list[dict[str, Any]]:
+    """Retrieve relevant customer-support documents.
 
-    # TODO(attendee): Add an OpenTelemetry span around retrieval.
-    # TODO(attendee): Record retrieval duration and result count.
+    Each returned doc carries its cosine similarity under "score".
+    """
+    with tracer.start_as_current_span(T.SPAN_RETRIEVE) as span:
+        span.set_attribute(T.LLM_ROUTE, route)
+        documents = await _retrieve(question)
+        scores = [document["score"] for document in documents]
+        span.set_attribute(T.RAG_DOCS_RETURNED, len(documents))
+        span.set_attribute(T.RAG_TOP_SCORE, max(scores, default=0.0))
+        return documents
+
+
+async def _retrieve(question: str) -> list[dict[str, Any]]:
+    question_vector = fake_embedding(question)
 
     if ACTIVE_CHAOS_PROFILE == "slow_rag":
         await asyncio.sleep(2.1)
 
     if ACTIVE_CHAOS_PROFILE == "poor_retrieval":
-        return [
-            {
-                "id": "irrelevant-document",
-                "title": "Unrelated Information",
-                "content": "The weather forecast is sunny today.",
-            }
-        ]
+        document = {
+            "id": "irrelevant-document",
+            "title": "Unrelated Information",
+            "content": "The weather forecast is sunny today.",
+        }
+        # Score it honestly so low relevance shows up in rag.top_score.
+        score = cosine_similarity(
+            question_vector,
+            fake_embedding(f"{document['title']} {document['content']}"),
+        )
+        return [{**document, "score": score}]
 
-    question_vector = fake_embedding(question)
     scored_documents = []
 
     for document in KNOWLEDGE_BASE:
@@ -174,7 +215,7 @@ async def retrieve(question: str) -> list[dict[str, str]]:
     scored_documents.sort(key=lambda item: item[0], reverse=True)
 
     return [
-        document
+        {**document, "score": score}
         for score, document in scored_documents[:2]
         if score > 0
     ]
@@ -185,14 +226,23 @@ async def retrieve(question: str) -> list[dict[str, str]]:
 
 def construct_prompt(
     question: str,
-    documents: list[dict[str, str]],
+    documents: list[dict[str, Any]],
     prompt_version: str = "v1",
+    route: str = "/rag",
 ) -> str:
     """Build the prompt using retrieved knowledge-base content."""
+    with tracer.start_as_current_span(T.SPAN_PROMPT) as span:
+        span.set_attribute(T.LLM_PROMPT_VERSION, prompt_version)
+        span.set_attribute(T.LLM_ROUTE, route)
+        prompt = _construct_prompt(question, documents, prompt_version)
+        return prompt
 
-    # TODO(attendee): Add a span around prompt construction.
-    # TODO(attendee): Capture prompt version and prompt length.
 
+def _construct_prompt(
+    question: str,
+    documents: list[dict[str, Any]],
+    prompt_version: str,
+) -> str:
     context = "\n".join(
         f"{document['title']}: {document['content']}"
         for document in documents
@@ -226,7 +276,33 @@ async def infer(
     prompt_version: str = "v1",
 ) -> dict[str, Any]:
     """Generate an answer using mock, Ollama, or OpenAI mode."""
+    model = {
+        "openai": os.getenv("OPENAI_MODEL", "gpt-4o-mini"),
+        "ollama": os.getenv("OLLAMA_MODEL", "llama3.2"),
+    }.get(LLM_MODE, LLM_MODE)
 
+    with tracer.start_as_current_span(T.SPAN_CHAT.format(model=model)) as span:
+        span.set_attribute(T.GEN_AI_OPERATION_NAME, "chat")
+        span.set_attribute(T.GEN_AI_SYSTEM, LLM_MODE)
+        span.set_attribute(T.GEN_AI_REQUEST_MODEL, model)
+        span.set_attribute(T.LLM_PROMPT_VERSION, prompt_version)
+        try:
+            result = await _infer(prompt, prompt_version)
+        except Exception as exc:
+            record_error(span, exc)
+            raise
+
+        price_model = MOCK_PRICE_AS if LLM_MODE == "mock" else model
+        result["cost_usd"] = compute_cost(
+            price_model, result["input_tokens"], result["output_tokens"]
+        ) or 0.0
+        span.set_attribute(T.GEN_AI_USAGE_INPUT_TOKENS, result["input_tokens"])
+        span.set_attribute(T.GEN_AI_USAGE_OUTPUT_TOKENS, result["output_tokens"])
+        span.set_attribute(T.LLM_COST_USD, result["cost_usd"])
+        return result
+
+
+async def _infer(prompt: str, prompt_version: str) -> dict[str, Any]:
     start_time = time.perf_counter()
 
     
@@ -273,10 +349,14 @@ async def infer(
 
         await asyncio.sleep(simulated_ttft_ms / 1000)
 
-        token_count = max(1, len(prompt.split()) // 2 + len(answer.split()))
+        input_tokens = len(prompt.split()) // 2
+        output_tokens = len(answer.split())
+        token_count = max(1, input_tokens + output_tokens)
 
         if prompt_version == "v2":
             token_count *= 3
+            input_tokens *= 3
+            output_tokens *= 3
 
 
     elif LLM_MODE == "ollama":
@@ -293,7 +373,9 @@ async def infer(
             result = response.json()
 
         answer = result.get("response", "")
-        token_count = result.get("eval_count", 0)
+        input_tokens = result.get("prompt_eval_count", 0)
+        output_tokens = result.get("eval_count", 0)
+        token_count = input_tokens + output_tokens
 
     elif LLM_MODE == "openai":
         api_key = os.getenv("OPENAI_API_KEY")
@@ -317,7 +399,10 @@ async def infer(
             result = response.json()
 
         answer = result["choices"][0]["message"]["content"]
-        token_count = result.get("usage", {}).get("total_tokens", 0)
+        usage = result.get("usage", {})
+        input_tokens = usage.get("prompt_tokens", 0)
+        output_tokens = usage.get("completion_tokens", 0)
+        token_count = usage.get("total_tokens", input_tokens + output_tokens)
 
     else:
         raise HTTPException(
@@ -330,6 +415,8 @@ async def infer(
     return {
         "answer": answer,
         "tokens": token_count,
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
         "ttft_ms": (
             simulated_ttft_ms
             if LLM_MODE == "mock"
@@ -348,11 +435,21 @@ async def execute_mcp_tool(
     payload: dict[str, Any],
     incoming_traceparent: str | None = None,
 ) -> dict[str, Any]:
-    """Call the local MCP-style HTTP tool router."""
+    """Call the local MCP-style HTTP tool router (one span per attempt).
 
-    # TODO(attendee): Propagate traceparent across this HTTP boundary.
-    # TODO(attendee): Add a span for the outbound MCP tool call.
+    traceparent is injected by the httpx auto-instrumentation (instrument_app).
+    """
+    with tracer.start_as_current_span(T.SPAN_TOOL.format(tool=tool_name)) as span:
+        span.set_attribute(T.GEN_AI_OPERATION_NAME, "execute_tool")
+        span.set_attribute(T.GEN_AI_TOOL_NAME, tool_name)
+        try:
+            return await _execute_mcp_tool(tool_name, payload)
+        except Exception as exc:
+            record_error(span, exc)
+            raise
 
+
+async def _execute_mcp_tool(tool_name: str, payload: dict[str, Any]) -> dict[str, Any]:
     allowed_tools = {
         "lookup_policy",
         "lookup_pricing",
@@ -382,11 +479,6 @@ async def execute_mcp_tool(
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Minimal tracing setup for the /ask example.
-    configure(
-        service_name="customer-support-demo",
-        otlp_endpoint=OTLP_ENDPOINT,
-    )
     yield
 
 
@@ -398,6 +490,20 @@ app = FastAPI(
 )
 
 app.include_router(mcp_router)
+
+
+@app.middleware("http")
+async def trace_id_header(request, call_next):
+    """Return the trace id so clients (scripts/smoke.py) can jump to Tempo."""
+    response = await call_next(request)
+    ctx = trace.get_current_span().get_span_context()
+    if ctx.is_valid:
+        response.headers["X-Trace-Id"] = format(ctx.trace_id, "032x")
+    return response
+
+# MCP tools are mounted in-process but called over HTTP (httpx), so the httpx
+# instrumentation propagates traceparent into the /mcp/tools/* server span.
+instrument_app(app)
 
 
 # ---------------------------------------------------------
@@ -417,32 +523,50 @@ async def health():
 # Ask endpoint
 # ---------------------------------------------------------
 
+def annotate_request(
+    span: Span,
+    route: str,
+    prompt_version: str,
+    question: str,
+) -> None:
+    """Request-level attributes the collector's tail sampling / TraceQL read."""
+    span.set_attribute(T.LLM_ROUTE, route)
+    span.set_attribute(T.LLM_PROMPT_VERSION, prompt_version)
+    logger.info("request route=%s prompt_version=%s question=%s",
+                route, prompt_version, T.redact(question)[:200])
+
+
 @app.post("/ask")
 async def ask(request: AskRequest):
     """Basic customer-support question endpoint."""
+    route = "/ask"
+    request_span = trace.get_current_span()
 
     if ACTIVE_CHAOS_PROFILE == "rate_limit":
-        raise HTTPException(status_code=429, detail="Simulated rate limit")
+        reject_rate_limited(route)
 
     effective_prompt_version = (
         "v2" if ACTIVE_CHAOS_PROFILE == "v2_regression"
         else request.prompt_version
     )
+    annotate_request(request_span, route, effective_prompt_version, request.question)
 
-    # This is intentionally the only endpoint with a starter span.
+    # Original starter span kept; pipeline spans nest under it.
     with tracer.start_as_current_span("customer_support.ask") as span:
-        span.set_attribute("http.route", "/ask")
-        span.set_attribute("prompt.version", effective_prompt_version)
+        span.set_attribute(T.LLM_ROUTE, route)
+        span.set_attribute(T.LLM_PROMPT_VERSION, effective_prompt_version)
 
-        documents = await retrieve(request.question)
+        documents = await retrieve(request.question, route)
 
         prompt = construct_prompt(
             request.question,
             documents,
             effective_prompt_version,
+            route,
         )
 
         result = await infer(prompt, effective_prompt_version)
+        request_span.set_attribute(T.LLM_COST_USD, result.get("cost_usd", 0.0))
 
         if ACTIVE_CHAOS_PROFILE == "silent_bad":
             result["answer"] = ""
@@ -451,6 +575,11 @@ async def ask(request: AskRequest):
             result["answer"] = (
                 "Your request has been processed. Please contact support."
             )
+
+        # QUALITY HOOK (Hreday): final answer = result["answer"], docs = documents,
+        # scores = [d["score"] for d in documents]
+        # apply_quality(request_span, check_quality(result["answer"], documents,
+        #     [d["score"] for d in documents]), route, effective_prompt_version)
 
         return {
             **result,
@@ -465,24 +594,29 @@ async def ask(request: AskRequest):
 
 @app.post("/rag")
 async def rag(request: AskRequest):
+    route = "/rag"
+    request_span = trace.get_current_span()
+
     if ACTIVE_CHAOS_PROFILE == "rate_limit":
-        raise HTTPException(status_code=429, detail="Simulated rate limit")
+        reject_rate_limited(route)
 
     effective_prompt_version = (
         "v2" if ACTIVE_CHAOS_PROFILE == "v2_regression"
         else request.prompt_version
     )
+    annotate_request(request_span, route, effective_prompt_version, request.question)
 
-    # TODO(attendee): Instrument retrieval and prompt construction.
-    documents = await retrieve(request.question)
+    documents = await retrieve(request.question, route)
 
     prompt = construct_prompt(
         request.question,
         documents,
         effective_prompt_version,
+        route,
     )
 
     result = await infer(prompt, effective_prompt_version)
+    request_span.set_attribute(T.LLM_COST_USD, result.get("cost_usd", 0.0))
 
     if ACTIVE_CHAOS_PROFILE == "v2_regression":
         result["answer"] = (
@@ -492,11 +626,18 @@ async def rag(request: AskRequest):
     if ACTIVE_CHAOS_PROFILE == "silent_bad":
         result["answer"] = ""
 
+    # QUALITY HOOK (Hreday): final answer = result["answer"], docs = documents,
+    # scores = [d["score"] for d in documents]
+    # apply_quality(request_span, check_quality(result["answer"], documents,
+    #     [d["score"] for d in documents]), route, effective_prompt_version)
+
     return {
         **result,
         "sources": [document["id"] for document in documents],
         "prompt_version": effective_prompt_version,
     }
+
+
 # ---------------------------------------------------------
 # Agent endpoint
 # ---------------------------------------------------------
@@ -506,24 +647,29 @@ async def agent(
     request: AgentRequest,
     traceparent: str | None = Header(default=None),
 ):
+    route = "/agent"
+    request_span = trace.get_current_span()
+
     if ACTIVE_CHAOS_PROFILE == "rate_limit":
-        raise HTTPException(status_code=429, detail="Simulated rate limit")
+        reject_rate_limited(route)
 
     effective_prompt_version = (
         "v2" if ACTIVE_CHAOS_PROFILE == "v2_regression"
         else request.prompt_version
     )
+    annotate_request(request_span, route, effective_prompt_version, request.question)
 
-    # TODO(attendee): Instrument the agent pipeline.
-    documents = await retrieve(request.question)
+    documents = await retrieve(request.question, route)
 
     prompt = construct_prompt(
         request.question,
         documents,
         effective_prompt_version,
+        route,
     )
 
     result = await infer(prompt, effective_prompt_version)
+    request_span.set_attribute(T.LLM_COST_USD, result.get("cost_usd", 0.0))
 
     question_lower = request.question.lower()
 
@@ -546,8 +692,11 @@ async def agent(
     retry_count = (
         3 if ACTIVE_CHAOS_PROFILE == "mcp_retry_loop" else 1
     )
+    request_span.set_attribute(T.GEN_AI_TOOL_NAME, tool_name)
 
-    for _ in range(retry_count):
+    for attempt in range(1, retry_count + 1):
+        # Set per attempt so the count is right even if an attempt raises.
+        request_span.set_attribute(T.MCP_TOOL_ATTEMPTS, attempt)
         tool_result = await execute_mcp_tool(
             tool_name,
             tool_payload,
@@ -561,6 +710,11 @@ async def agent(
 
     if ACTIVE_CHAOS_PROFILE == "silent_bad":
         result["answer"] = ""
+
+    # QUALITY HOOK (Hreday): final answer = result["answer"], docs = documents,
+    # scores = [d["score"] for d in documents]
+    # apply_quality(request_span, check_quality(result["answer"], documents,
+    #     [d["score"] for d in documents]), route, effective_prompt_version)
 
     return {
         **result,
