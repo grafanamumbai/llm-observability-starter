@@ -111,20 +111,99 @@ The `route` parameter provides a logical label for grouping application operatio
 
 ## PII and Content Redaction
 
-Prompts and retrieved context may contain sensitive information.
+PII is removed in two places, using the same patterns, before anything reaches Tempo or Loki.
 
-Set `redact_content=True` to exclude supported prompt and completion text fields from spans.
+**1. In the application (`llm_obs.redact`).** Everything the SDK and the demo record goes
+through `redact()` / `safe_attrs()` first: span attributes, log bodies and log fields,
+exception messages and stack traces (`record_exception_redacted()`), and the
+LangChain handler's prompts, completions, tool input/output and retrieved context,
+even with `redact_content=False`.
 
-```python
-handler = LlmObsCallbackHandler(
-    tracer=tracer,
-    redact_content=True,
-)
+| Replaced with | Matches |
+|---|---|
+| `[REDACTED_EMAIL]` | email addresses |
+| `[REDACTED_PAN]` | Indian PAN (`ABCDE1234F`) |
+| `[REDACTED_ID]` | 12-digit IDs such as Aadhaar (`1234 5678 9012`) |
+| `[REDACTED_PHONE]` | `+91-9876543210`, `98765 43210`, `+1-202-555-0147`, `(202) 555-0147`, 10-digit numbers |
+
+The demo never records the request body's `email`, `phone`, `pan`, `user_id` or
+`session_id`. The question is recorded only scrubbed and cut to 200 characters. Prompt
+and completion text are recorded only when `LLM_OBS_CAPTURE_CONTENT=true`, and are
+scrubbed even then. The question is also scrubbed before the prompt is built, so a
+model provider never receives raw PII.
+
+**2. In the collector (`transform/redact`).** As a backstop, the collector applies the
+same regexes to every span, resource, span-event and log attribute, and to log bodies,
+before tail sampling and export. `sdk/tests/test_collector_config.py` fails if the
+collector's patterns ever differ from the SDK's.
+
+---
+
+## Demo App Instrumentation (Track 4)
+
+The demo (`demo/demo/server.py`, `observe.py`, `quality.py`) is instrumented by hand
+with the OpenTelemetry SDK. `llm_obs.configure()` sets up OTLP export for traces,
+metrics and logs.
+
+### One connected trace per request
+
+```text
+POST /agent                                  FastAPI server span
+└─ customer_support.agent                    handler: quality attributes (below)
+   ├─ rag.retrieve                           rag.top_score, rag.document_ids, rag.low_relevance
+   ├─ mcp.tool lookup_pricing   (CLIENT)     injects W3C traceparent, mcp.call.fingerprint
+   │  └─ POST /mcp/tools/lookup_pricing      MCP server span, parented via traceparent
+   │     └─ mcp.tool.execute lookup_pricing  mcp.tool.result.found
+   ├─ prompt.build                           prompt.version, prompt.length_chars
+   └─ chat mock                 (CLIENT)     gen_ai.* tokens, ttft, estimated cost
 ```
 
-Token usage, latency, and available cost information can still be recorded.
+`/ask` and `/rag` have the same shape without the MCP call. `/agent` calls the tool
+*before* the model and puts the tool result in the prompt.
 
-Use appropriate redaction settings when instrumenting applications that handle sensitive data.
+### Quality attributes on the handler span
+
+The app judges every answer from its content, never from which fault is switched on:
+
+| Attribute | Meaning |
+|---|---|
+| `llm_obs.answer.outcome` | `ok`, `empty`, `unanswered` (a deflection such as "could not find" or "contact support"), `ungrounded` (grounding < 0.6), `off_topic` (shares no content with the question) or `error` (HTTP ≥ 400) |
+| `llm_obs.answer.grounding` | share of the answer's content words and numbers found in the retrieved documents and tool result |
+| `rag.top_score`, `rag.low_relevance` | lexical relevance of the best returned document (low means below 0.05) |
+| `mcp.calls`, `mcp.duplicate_calls` | tool calls in this request, and how many repeated an earlier identical call (same tool and arguments) |
+| `llm_obs.cost_usd`, `llm_obs.cost_micro_usd` | estimated cost of the request |
+| `prompt.version` | `v1`, `v2` or `other` (user input is clamped) |
+| `llm_obs.question` | the question, scrubbed and cut to 200 characters |
+
+### Metrics (Prometheus names)
+
+Labels are limited to bounded values only: `route`, `prompt_version` (v1, v2, other),
+`model`, `status_class`, `outcome`, `tool`, `token_type`, `stage`. There are never
+labels for user, session, prompt, answer or trace ID. Histograms carry exemplars that
+link to traces.
+
+| Metric | Labels |
+|---|---|
+| `llm_requests_total` | route, prompt_version, status_class, outcome |
+| `llm_request_duration_seconds` | route, prompt_version, status_class |
+| `llm_stage_duration_seconds` | route, stage (retrieve, prompt, mcp, inference) |
+| `llm_ttft_seconds` | route, prompt_version, model |
+| `llm_tokens_total` | route, prompt_version, model, token_type |
+| `llm_cost_usd_total`, `llm_cost_inr_total` | route, prompt_version, model |
+| `llm_answer_grounding` | route, prompt_version |
+| `rag_retrieval_top_score`, `rag_retrieval_low_relevance_total` | route |
+| `mcp_tool_calls_total` | tool, status_class |
+| `mcp_calls_per_request`, `mcp_duplicate_calls_total` | tool |
+
+Cost is estimated: mock tokens are priced as `MOCK_PRICE_MODEL` (default
+`gpt-4o-mini`), and INR = USD × `USD_INR_RATE` (default 85).
+
+### Logs
+
+One `llm_request_completed` log per request goes to Loki: INFO when the outcome is
+`ok`, WARN otherwise. Its fields (outcome, grounding, tokens, cost, MCP calls, scrubbed
+question, ...) are Loki structured metadata, and it carries `trace_id` / `span_id`.
+Grafana links a log to its trace, and a trace to its logs.
 
 ---
 
@@ -178,7 +257,9 @@ sdk/llm_obs/pricing.py
 
 Supported pricing entries include models from OpenAI, Anthropic, and Google.
 
-Mock, demo, and Ollama models use a zero-cost fallback.
+Mock, demo, and Ollama models use a zero-cost fallback in the SDK. The demo app prices its
+mock tokens as `MOCK_PRICE_MODEL` (default `gpt-4o-mini`) so cost dashboards show realistic,
+clearly estimated numbers.
 
 For models without a matching pricing entry, cost is unavailable rather than being guessed.
 
@@ -210,17 +291,19 @@ http://localhost:3000
 
 ## Grafana MCP Integration
 
-The project also supports the Grafana MCP server (`mcp-grafana`).
+`.mcp.json` registers the official `grafana/mcp-grafana` image (stdio) against
+`http://localhost:3000` with the Grafana admin login (`GRAFANA_USERNAME` /
+`GRAFANA_PASSWORD`, default `admin` / `admin`). Any MCP client that reads `.mcp.json`
+(e.g. Claude Code) picks it up. To check it without an AI client:
 
-Teams are expected to configure their MCP-compatible client to connect to their local Grafana instance:
-
-```text
-http://localhost:3000
+```bash
+python3 scripts/mcp_smoke.py                                  # list tools
+python3 scripts/mcp_smoke.py list_datasources '{}'
+python3 scripts/mcp_smoke.py query_prometheus \
+  '{"datasourceUid":"prometheus","expr":"sum(rate(llm_requests_total[5m]))","queryType":"instant"}'
 ```
 
-The Grafana stack must be running before connecting the MCP server.
-
-For setup instructions, refer to the official [Grafana MCP repository](https://github.com/grafana/mcp-grafana).
+See [judging-runbook.md](judging-runbook.md) for using it during an incident.
 
 ---
 

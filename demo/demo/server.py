@@ -7,11 +7,13 @@ import re
 import time
 from collections.abc import Iterator
 from contextlib import asynccontextmanager, contextmanager
+from pathlib import Path
 from typing import Any
 
 
 import httpx
 from fastapi import FastAPI, Header, HTTPException
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from opentelemetry import propagate, trace
@@ -490,6 +492,15 @@ app.include_router(mcp_router)
 # ---------------------------------------------------------
 # Health endpoint
 # ---------------------------------------------------------
+
+_CONSOLE = Path(__file__).with_name("console.html")
+
+
+@app.get("/console", include_in_schema=False)
+async def console() -> FileResponse:
+    """Small demo page: fault buttons, test requests and pre-filled Grafana links."""
+    return FileResponse(_CONSOLE, media_type="text/html")
+
 
 @app.get("/health")
 async def health():

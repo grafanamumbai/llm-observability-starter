@@ -26,46 +26,66 @@ Review `.env` and configure any required values for your environment.
 Run:
 
 ```bash
-docker compose up --build
+docker compose up --build -d
 ```
 
-This starts the lightweight Grafana observability stack and the demo application.
+This starts three containers:
 
-Wait for the containers to initialize.
+- `otel-lgtm`: Grafana, Prometheus, Tempo, Loki and the OpenTelemetry Collector, with the
+  dashboard and alert rules provisioned;
+- `demo-app`: the customer-support API on port 8000;
+- `traffic`: steady background traffic (about 1 request/s). It never changes fault
+  settings. Pause it with `docker compose stop traffic`.
 
 ## 4. Open Grafana
 
-Visit:
+Visit http://localhost:3000 (`admin` / `admin`). The home dashboard is
+**LLM Support — Overview**:
 
-http://localhost:3000
+- **Now**: requests/s, error rate, silent-failure rate, estimated cost per hour (INR).
+- **Requests, errors, latency**: RED by route, p50/p95/p99 with exemplars, and the
+  pipeline stage that holds the time.
+- **Tokens and cost**: tokens/min, estimated USD/INR, and cost per request by prompt version.
+- **Answer quality**: outcome mix, silent-failure ratio, grounding, retrieval relevance,
+  MCP calls per request, and v1 vs other prompt versions.
+- **Traces and logs**: recent kept traces and WARN request logs, each linked to its trace.
+- **Sampling savings**: spans and bytes before and after tail sampling, and what each policy kept.
+- **Alerts**: the seven rules in folder "LLM Support".
 
-Use the credentials configured by the local Grafana setup.
+Click an exemplar dot on a latency panel to open that request's trace. From a trace,
+"Logs for this span" opens its Loki log.
 
-Grafana provides the interface for exploring telemetry and visualizing application behavior.
+## 5. Generate extra traffic or a fault
 
-## 5. Generate sample traffic
+The quickest way is the demo console at http://localhost:8000/console: one button per fault, test requests, and one-click links to the Grafana queries. The commands below do the same by hand.
 
-Generate mixed traffic (`/ask`, `/rag`, `/agent`) using the traffic simulator:
+Background traffic runs on its own. For a burst:
 
 ```bash
-uv run python demo/demo/traffic.py --requests 100 --interval 0.2
+docker compose exec demo-app uv run --frozen --no-sync python -m demo.traffic --requests 200 --interval 0.1
 ```
 
-The simulator runs cleanly in `LLM_MODE=mock` without requiring an external LLM API key.
+To inject a fault (the judges' tool), use one of `slow_rag`, `poor_retrieval`,
+`rate_limit`, `mcp_retry_loop`, `silent_bad` or `v2_regression`:
+
+```bash
+curl -X POST localhost:8000/admin/chaos -H 'Content-Type: application/json' -d '{"profile":"silent_bad"}'
+curl -X POST localhost:8000/admin/chaos -H 'Content-Type: application/json' -d '{"profile":null}'   # clear
+```
+
+The matching alert fires within about 2–3 minutes. See [judging-runbook.md](judging-runbook.md).
 
 ## 6. Explore observability data
 
-In Grafana, explore the telemetry collected from the demo application.
+- **Tempo**: `{span.llm_obs.answer.outcome!="ok"}` finds bad answers;
+  `{span.mcp.duplicate_calls>=1}` finds retry loops; `{span.rag.low_relevance=true}` finds
+  poor retrieval.
+- **Loki**: `{service_name="customer-support-demo"} |= "llm_request_completed" | outcome!="ok"`.
+- **Prometheus**: `sum by (route, outcome) (rate(llm_requests_total[5m]))`.
 
-Focus on:
-
-- **Traces:** Follow application execution and inspect individual operations.
-- **Latency:** Understand how long requests and operations take.
-- **Token usage:** Inspect available model usage attributes.
-- **Errors:** Investigate failed operations and exceptions.
-- **Logs and metrics:** Correlate application behavior with the available telemetry.
-
-The exact data visible depends on which telemetry the demo application generates.
+Searching Tempo and Loki for PII returns nothing: emails, phone numbers, PAN and
+Aadhaar-style IDs are redacted before storage, even though about 10% of background
+questions contain them.
 
 ## 7. Understand the architecture
 
@@ -79,19 +99,19 @@ The local setup uses the following flow:
 
 The stack uses `grafana/otel-lgtm`, which provides Grafana, Tempo, Loki, Prometheus, and an OpenTelemetry Collector.
 
-## 8. Optional: Grafana MCP integration
+## 8. Grafana MCP integration
 
-The project also supports integration with the Grafana MCP server (`mcp-grafana`).
+`.mcp.json` runs the official `grafana/mcp-grafana` image against
+`http://localhost:3000` (admin / admin). MCP clients that read `.mcp.json` pick it up
+automatically. To check it by hand:
 
-Teams are expected to configure their MCP-compatible client to connect to the local Grafana instance:
-
-```text
-http://localhost:3000
+```bash
+python3 scripts/mcp_smoke.py                       # lists the ~90 tools
+python3 scripts/mcp_smoke.py list_datasources '{}'
 ```
 
-Start the observability stack before configuring the MCP server.
-
-For installation, authentication, and client setup, refer to the official [Grafana MCP repository](https://github.com/grafana/mcp-grafana).
+An example investigation done only through MCP is in
+[mcp-triage-example.md](mcp-triage-example.md).
 
 ## 9. Stop the stack
 
@@ -101,7 +121,7 @@ When you finish the demo, stop the containers:
 docker compose down
 ```
 
-To remove the stack's persistent volumes as well:
+To remove any persistent volumes as well:
 
 ```bash
 docker compose down -v

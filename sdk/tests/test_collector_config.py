@@ -45,7 +45,14 @@ def test_tail_sampling_policies() -> None:
     names = {policy["name"] for policy in sampling["policies"]}
     assert sampling["decision_wait"] == "10s"
     assert {
-        "drop-noise", "errors", "slow", "http-4xx-5xx", "bad-answers", "low-relevance",
+        "drop-noise", "admin-audit", "errors", "slow", "http-4xx-5xx", "bad-answers", "low-relevance",
         "mcp-duplicates", "mcp-many-calls", "high-cost", "non-v1-prompt", "healthy-baseline",
     } == names
-    assert "chaos" not in repr(sampling["policies"]).lower()  # decisions never read the fault switch
+    # Decisions never read which fault is active (no policy keys on a chaos attribute).
+    keys = [
+        settings.get("key", "")
+        for policy in sampling["policies"]
+        for settings in policy.values()
+        if isinstance(settings, dict)
+    ]
+    assert not [key for key in keys if "chaos" in key]

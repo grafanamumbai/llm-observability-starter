@@ -80,7 +80,13 @@ processors:
               type: string_attribute
               string_attribute:
                 key: url.path
-                values: [/health, /docs, /openapi.json, /favicon.ico]
+                values: [/health, /docs, /openapi.json, /favicon.ico, /console]
+      # Who switched a fault on or off, and when: always kept as an audit trail.
+      - name: admin-audit
+        type: string_attribute
+        string_attribute:
+          key: url.path
+          values: [/admin/chaos]
       - name: errors
         type: status_code
         status_code:

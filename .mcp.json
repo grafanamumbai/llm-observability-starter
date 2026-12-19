@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "grafana": {
+      "command": "docker",
+      "args": [
+        "run", "--rm", "-i", "--network", "host",
+        "-e", "GRAFANA_URL=http://localhost:3000",
+        "-e", "GRAFANA_USERNAME=${GRAFANA_USERNAME:-admin}",
+        "-e", "GRAFANA_PASSWORD=${GRAFANA_PASSWORD:-admin}",
+        "grafana/mcp-grafana:latest", "-t", "stdio"
+      ]
+    }
+  }
+}

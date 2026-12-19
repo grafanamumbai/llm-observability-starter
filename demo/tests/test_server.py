@@ -372,3 +372,9 @@ def test_slow_rag_chaos(client):
 
     assert response.status_code == 200
     assert elapsed >= 2.0
+
+def test_demo_console_page(client):
+    response = client.get("/console")
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/html")
+    assert "/admin/chaos" in response.text

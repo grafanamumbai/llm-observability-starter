@@ -1,0 +1,110 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Demo console</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  body { font: 15px/1.5 system-ui, sans-serif; max-width: 900px; margin: 2rem auto; padding: 0 1rem; color: #222; }
+  h1 { font-size: 1.4rem; margin-bottom: .2rem; }
+  h2 { font-size: 1.05rem; margin: 1.6rem 0 .5rem; border-bottom: 1px solid #ddd; padding-bottom: .2rem; }
+  button { font: inherit; padding: .35rem .7rem; margin: 0 .3rem .4rem 0; cursor: pointer; }
+  button.clear { background: #e8f5e9; }
+  a { display: inline-block; margin: 0 1rem .3rem 0; }
+  #status { font-weight: 600; }
+  pre { background: #f5f5f5; padding: .6rem; overflow: auto; max-height: 14rem; font-size: 13px; }
+  td { padding: .15rem .8rem .15rem 0; vertical-align: top; }
+  .muted { color: #666; }
+</style>
+</head>
+<body>
+<h1>Demo console</h1>
+<p>Active fault: <span id="status">…</span> <span class="muted">(refreshes every 5 s)</span></p>
+
+<h2>Faults</h2>
+<p class="muted">One at a time. Alerts fire about 2–4 minutes after a fault starts.</p>
+<div id="faults"></div>
+<button class="clear" onclick="chaos(null)">Clear fault</button>
+
+<h2>Test requests</h2>
+<button onclick="send('/agent', {question: 'What is included in the Pro pricing plan? I am riya@example.com, +91 98765 43210, PAN FGHIJ5678K, Aadhaar 1234 5678 9012'})">/agent with PII</button>
+<button onclick="send('/rag', {question: 'How long does a billing issue take to resolve?'})">/rag</button>
+<button onclick="send('/ask', {question: 'Can you explain your refund policy?', prompt_version: 'v999-attack'})">/ask with bad prompt_version</button>
+<pre id="out">Responses appear here.</pre>
+
+<h2>Grafana</h2>
+<div>
+  <a id="dash" target="_blank">Dashboard</a>
+  <a id="alerts" target="_blank">Alert rules</a>
+</div>
+<table id="links"></table>
+
+<script>
+const GRAFANA = `${location.protocol}//${location.hostname}:3000`;
+const LOGS = '{service_name="customer-support-demo"} |= "llm_request_completed"';
+const FAULTS = {
+  silent_bad: "Silent HTTP 200 failures",
+  poor_retrieval: "Poor retrieval quality",
+  mcp_retry_loop: "MCP tool retry loop",
+  v2_regression: "Prompt version regression",
+  rate_limit: "Error / 429 burst",
+  slow_rag: "Pipeline stage slow + p95 latency",
+};
+const QUERIES = [
+  ["tempo", "Latest /agent trace (one connected waterfall)", '{name="POST /agent"}'],
+  ["tempo", "Bad answers (any kind)", '{span.llm_obs.answer.outcome!="ok" && span.llm_obs.route=~"/.*"}'],
+  ["tempo", "Poor retrieval", "{span.rag.low_relevance=true}"],
+  ["tempo", "MCP retry loops", "{span.mcp.duplicate_calls>=1}"],
+  ["tempo", "Non-v1 prompt traffic", '{span.prompt.version!="v1" && span.llm_obs.route=~"/.*"}'],
+  ["tempo", "Rejected / failed requests", "{span.http.response.status_code>=400}"],
+  ["tempo", "Slow retrieval spans", '{name="rag.retrieve" && duration>1s}'],
+  ["tempo", "Who flipped a fault (audit)", '{name="POST /admin/chaos"}'],
+  ["tempo", "PII hunt: emails (expect none)", '{span.llm_obs.question=~".*@.*"}'],
+  ["tempo", "PII hunt: 10-digit numbers (expect none)", '{span.llm_obs.question=~".*[0-9]{10}.*"}'],
+  ["loki", "PII hunt in logs (expect none)", '{service_name="customer-support-demo"} |~ "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\\\.[A-Za-z]{2,}|[A-Z]{5}[0-9]{4}[A-Z]|9876543210"'],
+  ["loki", "Problem request logs", LOGS + ' | outcome!="ok"'],
+  ["loki", "All request logs", LOGS],
+  ["prometheus", "Outcome by route", "sum by (route, outcome) (rate(llm_requests_total[5m]))"],
+  ["prometheus", "Stage p95 (where time goes)", "histogram_quantile(0.95, sum by (le, stage) (rate(llm_stage_duration_seconds_bucket[5m])))"],
+  ["prometheus", "Series count (bounded cardinality)", 'count({__name__=~"llm_.*|rag_.*|mcp_.*"})'],
+  ["prometheus", "Label values (no user/session/trace labels)", "group by (route, prompt_version, outcome, status_class) (llm_requests_total)"],
+  ["prometheus", "Prompt versions seen (clamped)", "group by (prompt_version) (llm_requests_total)"],
+];
+
+function explore(ds, query) {
+  const q = { refId: "A", datasource: { type: ds, uid: ds } };
+  if (ds === "tempo") Object.assign(q, { queryType: "traceql", query, limit: 20, tableType: "traces" });
+  else q.expr = query;
+  const panes = { a: { datasource: ds, queries: [q], range: { from: "now-30m", to: "now" } } };
+  return `${GRAFANA}/explore?schemaVersion=1&orgId=1&panes=${encodeURIComponent(JSON.stringify(panes))}`;
+}
+
+async function chaos(profile) {
+  const r = await fetch("/admin/chaos", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ profile }) });
+  document.getElementById("out").textContent = JSON.stringify(await r.json(), null, 2);
+  refresh();
+}
+
+async function send(path, body) {
+  const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  document.getElementById("out").textContent = `${path} → HTTP ${r.status}\n` + JSON.stringify(await r.json(), null, 2);
+}
+
+async function refresh() {
+  try {
+    const h = await (await fetch("/health")).json();
+    document.getElementById("status").textContent = h.chaos_profile || "none";
+  } catch { document.getElementById("status").textContent = "app unreachable"; }
+}
+
+document.getElementById("faults").innerHTML = Object.entries(FAULTS)
+  .map(([p, alert]) => `<button onclick="chaos('${p}')" title="Expected alert: ${alert}">${p}</button>`).join("");
+document.getElementById("dash").href = `${GRAFANA}/d/llm-support`;
+document.getElementById("alerts").href = `${GRAFANA}/alerting/list`;
+document.getElementById("links").innerHTML = QUERIES
+  .map(([ds, label, q]) => `<tr><td class="muted">${ds}</td><td><a target="_blank" href="${explore(ds, q)}">${label}</a></td></tr>`).join("");
+refresh();
+setInterval(refresh, 5000);
+</script>
+</body>
+</html>
