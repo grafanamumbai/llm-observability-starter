@@ -92,8 +92,8 @@ plus `fastapi.*` children) through the global tracer provider that
 **The running deployment.** These files live outside the repo, in
 `/root/llm-obs-local/`:
 - `override.yml` sets:
-  - Grafana on `0.0.0.0:3000`, with anonymous Viewer access and a random admin
-    password (kept for now; the owner switches to `admin/admin` later);
+  - Grafana on `0.0.0.0:3000`, with anonymous Viewer access and the admin login
+    `admin/admin` (owner's decision);
   - OTLP published only on `127.0.0.1:14317/14318`;
   - `restart: unless-stopped`.
 - `.env` holds the Grafana admin password, which mcp-grafana also uses. Secrets never go in git.
@@ -367,9 +367,7 @@ without a fault.
 `grafana/mcp-grafana` image and connect it to `http://localhost:3000` with the Grafana
 admin user (basic auth, `GRAFANA_USERNAME` / `GRAFANA_PASSWORD`).
 - In the repo, the defaults are `admin` / `admin`, matching the requirement.
-- On this VM, the password comes from `/root/llm-obs-local/.env`. It is the random
-  admin password for now, and becomes `admin` when the owner switches Grafana to
-  `admin/admin`. No config change is needed: the MCP server reads the same variable.
+- On this VM, the login is also `admin/admin` (owner's decision).
 
 **Registration.**
 - Register it for T3 Code's agents through the T3 MCP server tool, as a stdio server:
