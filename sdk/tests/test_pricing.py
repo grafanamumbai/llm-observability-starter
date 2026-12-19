@@ -44,3 +44,16 @@ def test_mock_demo_and_ollama_models_have_zero_cost() -> None:
 
 def test_unknown_model_still_returns_none() -> None:
     assert compute_cost("unknown-provider-model", 100, 100) is None
+
+def test_usd_to_inr_default_rate(monkeypatch) -> None:
+    from llm_obs.pricing import usd_to_inr
+
+    monkeypatch.delenv("USD_INR_RATE", raising=False)
+    assert usd_to_inr(1.0) == 85.0
+
+
+def test_usd_to_inr_env_rate(monkeypatch) -> None:
+    from llm_obs.pricing import usd_to_inr
+
+    monkeypatch.setenv("USD_INR_RATE", "90")
+    assert usd_to_inr(1.0) == 90.0

@@ -6,6 +6,8 @@ Update this table as providers change their pricing.
 
 from __future__ import annotations
 
+import os
+
 # {model_id: {input: $/1M, output: $/1M}}
 _PRICING: dict[str, dict[str, float]] = {
     # OpenAI
@@ -65,3 +67,10 @@ def compute_cost(model: str, input_tokens: int, output_tokens: int) -> float | N
 def known_models() -> list[str]:
     """Return all model IDs that have a pricing entry."""
     return list(_PRICING)
+
+
+def usd_to_inr(usd: float, rate: float | None = None) -> float:
+    """Convert USD to INR using `rate`, else env USD_INR_RATE (default 85.0)."""
+    if rate is None:
+        rate = float(os.getenv("USD_INR_RATE", "85.0"))
+    return usd * rate
