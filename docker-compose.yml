@@ -6,6 +6,8 @@ services:
       - "3000:3000"
       - "4317:4317"
       - "4318:4318"
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
     volumes:
       - ./docker/otel-lgtm/otelcol-config.yaml:/otel-lgtm/otelcol-config.yaml
       - ./dashboards/provisioning/datasources:/otel-lgtm/grafana/conf/provisioning/datasources
@@ -20,5 +22,36 @@ services:
     environment:
       LLM_MODE: mock
       OTLP_ENDPOINT: http://otel-lgtm:4317
+      # Mock tokens are priced like this model so cost dashboards show real numbers (estimated).
+      MOCK_PRICE_MODEL: ${MOCK_PRICE_MODEL:-gpt-4o-mini}
+      USD_INR_RATE: ${USD_INR_RATE:-85.0}
+      # Prompt/completion text is never recorded unless this is true (and is scrubbed even then).
+      LLM_OBS_CAPTURE_CONTENT: ${LLM_OBS_CAPTURE_CONTENT:-false}
     depends_on:
       - otel-lgtm
+
+  # Steady background traffic so dashboards and alerts always have data.
+  # Never touches /admin/chaos. Stop it with: docker compose stop traffic
+  traffic:
+    build:
+      context: .
+      dockerfile: demo/Dockerfile
+    mem_limit: 128m
+    restart: unless-stopped
+    command:
+      - uv
+      - run
+      - --frozen
+      - --no-sync
+      - python
+      - -m
+      - demo.traffic
+      - --forever
+      - --interval
+      - ${TRAFFIC_INTERVAL:-1.0}
+      - --chaos-share
+      - "0"
+      - --base-url
+      - http://demo-app:8000
+    depends_on:
+      - demo-app

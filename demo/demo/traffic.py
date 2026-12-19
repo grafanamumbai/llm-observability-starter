@@ -3,8 +3,10 @@
 
 import argparse
 import asyncio
+import os
 import random
 import uuid
+from typing import Any
 
 import httpx
 
@@ -52,72 +54,100 @@ FAKE_CUSTOMERS = [
 ]
 
 
-async def send_request(
-    client: httpx.AsyncClient,
-    endpoint: str,
-    chaos_profile: str | None = None,
-) -> None:
-    customer = random.choice(FAKE_CUSTOMERS)
+def build_payload(
+    rng: random.Random, pii_share: float, prompt_version: str = "v1"
+) -> dict[str, Any]:
+    """One synthetic request body; a share of questions carry PII in free text."""
+    customer = rng.choice(FAKE_CUSTOMERS)
+    question = rng.choice(QUESTIONS)
+    if rng.random() < pii_share:
+        question += PII_SUFFIX
 
-    payload = {
-        "question": random.choice(QUESTIONS),
+    return {
+        "question": question,
         "user_id": f"user-{uuid.uuid4().hex[:8]}",
         "session_id": f"session-{uuid.uuid4().hex[:8]}",
         "email": customer["email"],
         "phone": customer["phone"],
         "pan": customer["pan"],
-        "prompt_version": "v2" if chaos_profile == "v2_regression" else "v1",
+        "prompt_version": prompt_version,
     }
 
+
+async def send_request(
+    client: httpx.AsyncClient,
+    endpoint: str,
+    payload: dict[str, Any],
+    chaos_profile: str | None = None,
+) -> None:
     try:
         if chaos_profile:
-            # TODO(attendee): Instrument chaos-profile traffic separately.
-            await client.post(
-                "/admin/chaos",
-                json={"profile": chaos_profile},
-            )
+            await client.post("/admin/chaos", json={"profile": chaos_profile})
 
         response = await client.post(endpoint, json=payload)
         print(
             f"{endpoint:8} | "
             f"chaos={chaos_profile or 'none':16} | "
-            f"status={response.status_code}"
+            f"status={response.status_code}",
+            flush=True,
         )
 
     except httpx.HTTPError as exc:
-        print(f"{endpoint} | request failed: {exc}")
+        print(f"{endpoint} | request failed: {exc}", flush=True)
 
 
-async def run_traffic(total_requests: int, interval: float) -> None:
-    endpoints = ["/ask", "/rag", "/agent"]
+def pick_endpoint(rng: random.Random, chaos_profile: str | None) -> str:
+    if chaos_profile == "mcp_retry_loop":
+        return "/agent"
+    if chaos_profile in {"slow_rag", "poor_retrieval"}:
+        return "/rag"
+    if chaos_profile in {"rate_limit", "v2_regression"}:
+        return "/ask"
+    return rng.choice(["/ask", "/rag", "/agent"])
+
+
+async def run_traffic(
+    total_requests: int,
+    interval: float,
+    *,
+    forever: bool = False,
+    chaos_share: float = 0.05,
+    pii_share: float = 0.1,
+    base_url: str | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+    seed: int | None = None,
+) -> None:
+    """Send synthetic traffic.
+
+    With chaos_share == 0 (always the case for --forever background traffic) the
+    generator never touches /admin/chaos, so it cannot clear a fault someone else set.
+    """
+    rng = random.Random(seed)
+    uses_chaos = chaos_share > 0 and not forever
 
     async with httpx.AsyncClient(
-        base_url=BASE_URL,
+        base_url=base_url or BASE_URL,
         timeout=30.0,
+        transport=transport,
     ) as client:
-        # Reset any previously active chaos profile.
-        await client.post("/admin/chaos", json={"profile": None})
+        if uses_chaos:
+            # Reset any previously active chaos profile.
+            await client.post("/admin/chaos", json={"profile": None})
 
-        for index in range(total_requests):
-            # 95% normal traffic, 5% chaos traffic.
+        sent = 0
+        while forever or sent < total_requests:
             chaos_profile = (
-                random.choice(CHAOS_PROFILES)
-                if random.random() < 0.05
+                rng.choice(CHAOS_PROFILES)
+                if uses_chaos and rng.random() < chaos_share
                 else None
             )
-
-            if chaos_profile == "mcp_retry_loop":
-                endpoint = "/agent"
-            elif chaos_profile in {"slow_rag", "poor_retrieval"}:
-                endpoint = "/rag"
-            elif chaos_profile in {"rate_limit", "v2_regression"}:
-                endpoint = "/ask"
-            elif chaos_profile == "silent_bad":
-                endpoint = random.choice(endpoints)
-            else:
-                endpoint = random.choice(endpoints)
-
-            await send_request(client, endpoint, chaos_profile)
+            payload = build_payload(
+                rng,
+                pii_share,
+                prompt_version="v2" if chaos_profile == "v2_regression" else "v1",
+            )
+            await send_request(client, pick_endpoint(rng, chaos_profile), payload, chaos_profile)
+            sent += 1
 
             # Reset chaos after each request to avoid contaminating
             # subsequent normal requests.
@@ -126,7 +156,7 @@ async def run_traffic(total_requests: int, interval: float) -> None:
 
             await asyncio.sleep(interval)
 
-    print(f"\nFinished generating {total_requests} requests.")
+    print(f"\nFinished generating {sent} requests.")
 
 
 def main() -> None:
@@ -135,9 +165,22 @@ def main() -> None:
     )
     parser.add_argument("--requests", type=int, default=100)
     parser.add_argument("--interval", type=float, default=0.2)
+    parser.add_argument("--forever", action="store_true", help="run until stopped; never posts /admin/chaos")
+    parser.add_argument("--chaos-share", type=float, default=0.05)
+    parser.add_argument("--pii-share", type=float, default=0.1)
+    parser.add_argument("--base-url", default=os.getenv("TRAFFIC_BASE_URL", BASE_URL))
     args = parser.parse_args()
 
-    asyncio.run(run_traffic(args.requests, args.interval))
+    asyncio.run(
+        run_traffic(
+            args.requests,
+            args.interval,
+            forever=args.forever,
+            chaos_share=args.chaos_share,
+            pii_share=args.pii_share,
+            base_url=args.base_url,
+        )
+    )
 
 
 if __name__ == "__main__":
