@@ -96,7 +96,7 @@ plus `fastapi.*` children) through the global tracer provider that
     password (kept for now; the owner switches to `admin/admin` later);
   - OTLP published only on `127.0.0.1:14317/14318`;
   - `restart: unless-stopped`.
-- `.env` holds the Grafana password and the mcp-grafana token. Secrets never go in git.
+- `.env` holds the Grafana admin password, which mcp-grafana also uses. Secrets never go in git.
 
 The repo's own `docker-compose.yml` stays judge-friendly: standard ports and
 `admin/admin` defaults.
@@ -363,15 +363,19 @@ without a fault.
 
 ### 10. mcp-grafana
 
-**Install and auth.**
-- Pull the official `grafana/mcp-grafana` image.
-- Create a Grafana service account `mcp-grafana` with the Viewer role, plus a token.
-  The token is stored in `/root/llm-obs-local/.env`.
+**Install and auth.** As the problem statement specifies: pull the official
+`grafana/mcp-grafana` image and connect it to `http://localhost:3000` with the Grafana
+admin user (basic auth, `GRAFANA_USERNAME` / `GRAFANA_PASSWORD`).
+- In the repo, the defaults are `admin` / `admin`, matching the requirement.
+- On this VM, the password comes from `/root/llm-obs-local/.env`. It is the random
+  admin password for now, and becomes `admin` when the owner switches Grafana to
+  `admin/admin`. No config change is needed: the MCP server reads the same variable.
 
 **Registration.**
 - Register it for T3 Code's agents through the T3 MCP server tool, as a stdio server:
-  `docker run --rm -i --network host -e GRAFANA_URL=http://localhost:3000 -e GRAFANA_SERVICE_ACCOUNT_TOKEN=… grafana/mcp-grafana -t stdio`.
-- Add `.mcp.json` to the repo with env-var expansion. No secrets go in git.
+  `docker run --rm -i --network host -e GRAFANA_URL=http://localhost:3000 -e GRAFANA_USERNAME=admin -e GRAFANA_PASSWORD=… grafana/mcp-grafana -t stdio`.
+- Add `.mcp.json` to the repo with env-var expansion (`${GRAFANA_PASSWORD:-admin}`).
+  No secrets go in git.
 
 **Verification.**
 1. Through the MCP tools, list datasources and run a PromQL query, a LogQL query and a
@@ -430,4 +434,3 @@ requires it.
   keys on v2's own quality and cost against v1's cost an hour earlier.
 - A 10% healthy sample rate; no external alert notifications.
 - Prompt and completion text not captured by default.
-- mcp-grafana uses a Viewer service-account token, not admin credentials.
