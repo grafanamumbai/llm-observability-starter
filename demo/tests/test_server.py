@@ -378,3 +378,4 @@ def test_demo_console_page(client):
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("text/html")
     assert "/admin/chaos" in response.text
+    assert 'id="search"' in response.text  # search logs/traces by question text

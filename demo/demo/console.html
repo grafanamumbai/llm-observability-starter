@@ -8,6 +8,7 @@
   body { font: 15px/1.5 system-ui, sans-serif; max-width: 900px; margin: 2rem auto; padding: 0 1rem; color: #222; }
   h1 { font-size: 1.4rem; margin-bottom: .2rem; }
   h2 { font-size: 1.05rem; margin: 1.6rem 0 .5rem; border-bottom: 1px solid #ddd; padding-bottom: .2rem; }
+  input, select { font: inherit; padding: .3rem; margin: 0 .3rem .4rem 0; }
   button { font: inherit; padding: .35rem .7rem; margin: 0 .3rem .4rem 0; cursor: pointer; }
   button.clear { background: #e8f5e9; }
   a { display: inline-block; margin: 0 1rem .3rem 0; }
@@ -31,6 +32,15 @@
 <button onclick="send('/rag', {question: 'How long does a billing issue take to resolve?'})">/rag</button>
 <button onclick="send('/ask', {question: 'Can you explain your refund policy?', prompt_version: 'v999-attack'})">/ask with bad prompt_version</button>
 <pre id="out">Responses appear here.</pre>
+
+<h2>Find a request</h2>
+<p class="muted">Type any words from the question (case-insensitive). Logs keep every request; traces keep only problem requests plus 10% of healthy ones.</p>
+<form onsubmit="findRequest(event)">
+  <input id="search" placeholder="e.g. aryan" size="40" required>
+  <select id="range"><option value="now-1h">last 1 h</option><option value="now-6h">last 6 h</option><option value="now-24h">last 24 h</option></select>
+  <button name="target" value="loki">Search logs</button>
+  <button name="target" value="tempo">Search traces</button>
+</form>
 
 <h2>Grafana</h2>
 <div>
@@ -71,11 +81,28 @@ const QUERIES = [
   ["prometheus", "Prompt versions seen (clamped)", "group by (prompt_version) (llm_requests_total)"],
 ];
 
-function explore(ds, query) {
+// Escape for a regex, then for a double-quoted LogQL/TraceQL string.
+function quoted(text) {
+  const regex = text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return regex.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+}
+
+function findRequest(event) {
+  event.preventDefault();
+  const term = quoted(document.getElementById("search").value.trim());
+  const from = document.getElementById("range").value;
+  const ds = event.submitter.value;
+  const query = ds === "loki"
+    ? `${LOGS} | question=~"(?i).*${term}.*"`
+    : `{span.llm_obs.question=~"(?i).*${term}.*"}`;
+  window.open(explore(ds, query, from), "_blank");
+}
+
+function explore(ds, query, from = "now-30m") {
   const q = { refId: "A", datasource: { type: ds, uid: ds } };
   if (ds === "tempo") Object.assign(q, { queryType: "traceql", query, limit: 20, tableType: "traces" });
   else q.expr = query;
-  const panes = { a: { datasource: ds, queries: [q], range: { from: "now-30m", to: "now" } } };
+  const panes = { a: { datasource: ds, queries: [q], range: { from, to: "now" } } };
   return `${GRAFANA}/explore?schemaVersion=1&orgId=1&panes=${encodeURIComponent(JSON.stringify(panes))}`;
 }
 
