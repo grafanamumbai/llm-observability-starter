@@ -3,7 +3,8 @@ import asyncio
 import os
 import re
 import time
-from contextlib import asynccontextmanager
+from collections.abc import Iterator
+from contextlib import asynccontextmanager, contextmanager
 from typing import Any
 
 
@@ -12,11 +13,20 @@ from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 
 from opentelemetry import trace
-from llm_obs import configure
+from opentelemetry.trace import Span, SpanKind
+from llm_obs import attributes as attrs
+from llm_obs import compute_cost, configure, record_exception_redacted, redact
+from llm_obs.pricing import usd_to_inr
 
 from .mcp_tools import router as mcp_router
-from .observe import RequestObservation, observe_request
-from .quality import stems
+from .observe import (
+    RequestObservation,
+    observe_request,
+    record_inference,
+    record_retrieval,
+    record_stage,
+)
+from .quality import clamp_prompt_version, is_low_relevance, stems
 
 
 # ---------------------------------------------------------
@@ -294,10 +304,14 @@ async def infer(
 
         await asyncio.sleep(simulated_ttft_ms / 1000)
 
-        token_count = max(1, len(prompt.split()) // 2 + len(answer.split()))
+        input_tokens = max(1, len(prompt.split()) // 2)
+        output_tokens = len(answer.split())
 
         if prompt_version == "v2":
-            token_count *= 3
+            input_tokens *= 3
+            output_tokens *= 3
+
+        token_count = input_tokens + output_tokens
 
 
     elif LLM_MODE == "ollama":
@@ -314,7 +328,9 @@ async def infer(
             result = response.json()
 
         answer = result.get("response", "")
-        token_count = result.get("eval_count", 0)
+        input_tokens = result.get("prompt_eval_count", 0)
+        output_tokens = result.get("eval_count", 0)
+        token_count = input_tokens + output_tokens
 
     elif LLM_MODE == "openai":
         api_key = os.getenv("OPENAI_API_KEY")
@@ -338,7 +354,10 @@ async def infer(
             result = response.json()
 
         answer = result["choices"][0]["message"]["content"]
-        token_count = result.get("usage", {}).get("total_tokens", 0)
+        usage = result.get("usage", {})
+        input_tokens = usage.get("prompt_tokens", 0)
+        output_tokens = usage.get("completion_tokens", 0)
+        token_count = usage.get("total_tokens", input_tokens + output_tokens)
 
     else:
         raise HTTPException(
@@ -351,6 +370,8 @@ async def infer(
     return {
         "answer": answer,
         "tokens": token_count,
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
         "ttft_ms": (
             simulated_ttft_ms
             if LLM_MODE == "mock"
@@ -441,6 +462,121 @@ async def health():
 GENERIC_ANSWER = "Your request has been processed. Please contact support."
 
 
+# ---------------------------------------------------------
+# Traced pipeline stages
+# ---------------------------------------------------------
+
+@contextmanager
+def pipeline_span(name: str, kind: SpanKind = SpanKind.INTERNAL) -> Iterator[Span]:
+    """A span whose exceptions are recorded with PII scrubbed (never the raw message)."""
+    with tracer.start_as_current_span(
+        name, kind=kind, record_exception=False, set_status_on_exception=False
+    ) as span:
+        try:
+            yield span
+        except Exception as exc:
+            record_exception_redacted(span, exc)
+            raise
+
+
+def _capture_content() -> bool:
+    return os.getenv("LLM_OBS_CAPTURE_CONTENT", "false").lower() == "true"
+
+
+async def traced_retrieve(question: str, route: str) -> tuple[list[dict[str, str]], float]:
+    started = time.perf_counter()
+    with pipeline_span("rag.retrieve") as span:
+        documents, top_score = await retrieve_with_score(question)
+        low = is_low_relevance(top_score)
+        span.set_attributes(
+            {
+                attrs.RAG_DOCUMENTS_COUNT: len(documents),
+                attrs.RAG_TOP_SCORE: round(top_score, 3),
+                attrs.RAG_DOCUMENT_IDS: [document["id"] for document in documents],
+                attrs.RAG_LOW_RELEVANCE: low,
+            }
+        )
+        record_retrieval(route, top_score, low)
+    record_stage(route, "retrieve", time.perf_counter() - started)
+    return documents, top_score
+
+
+def traced_build_prompt(
+    question: str,
+    documents: list[dict[str, str]],
+    prompt_version: str,
+    route: str,
+    tool_context: str | None = None,
+) -> str:
+    started = time.perf_counter()
+    with pipeline_span("prompt.build") as span:
+        prompt = construct_prompt(question, documents, prompt_version)
+        if tool_context:
+            prompt = prompt.replace(
+                "\n\nCustomer question:",
+                f"\n\nTool result:\n{tool_context}\n\nCustomer question:",
+            )
+        span.set_attributes(
+            {
+                attrs.PROMPT_VERSION: clamp_prompt_version(prompt_version),
+                attrs.PROMPT_LENGTH: len(prompt),
+            }
+        )
+    record_stage(route, "prompt", time.perf_counter() - started)
+    return prompt
+
+
+def _estimated_cost(model: str, input_tokens: int, output_tokens: int) -> float:
+    priced_as = os.getenv("MOCK_PRICE_MODEL", "gpt-4o-mini") if model == "mock" else model
+    return compute_cost(priced_as, input_tokens, output_tokens) or 0.0
+
+
+async def traced_infer(prompt: str, prompt_version: str, route: str) -> dict[str, Any]:
+    started = time.perf_counter()
+    model = LLM_MODE
+    with pipeline_span(f"chat {model}", kind=SpanKind.CLIENT) as span:
+        span.set_attributes(
+            {
+                attrs.GEN_AI_OPERATION_NAME: "chat",
+                attrs.GEN_AI_SYSTEM: LLM_MODE,
+                attrs.GEN_AI_REQUEST_MODEL: model,
+                attrs.PROMPT_VERSION: clamp_prompt_version(prompt_version),
+            }
+        )
+        result = dict(await infer(prompt, prompt_version))
+
+        response_model = str(result.get("model", model))
+        input_tokens = int(result.get("input_tokens", result.get("tokens", 0)))
+        output_tokens = int(result.get("output_tokens", 0))
+        cost_usd = _estimated_cost(response_model, input_tokens, output_tokens)
+        ttft_ms = float(result.get("ttft_ms", 0.0))
+
+        span.set_attributes(
+            {
+                attrs.GEN_AI_RESPONSE_MODEL: response_model,
+                attrs.GEN_AI_USAGE_INPUT_TOKENS: input_tokens,
+                attrs.GEN_AI_USAGE_OUTPUT_TOKENS: output_tokens,
+                attrs.LLM_OBS_TTFT_MS: ttft_ms,
+                attrs.LLM_OBS_COST_USD: cost_usd,
+                attrs.LLM_OBS_COST_INR: usd_to_inr(cost_usd),
+            }
+        )
+        if _capture_content():
+            span.set_attributes(
+                {
+                    attrs.LLM_OBS_PROMPT: redact(prompt),
+                    attrs.LLM_OBS_COMPLETION: redact(str(result.get("answer", ""))),
+                }
+            )
+        record_inference(
+            route, prompt_version, response_model, ttft_ms / 1000,
+            input_tokens, output_tokens, cost_usd,
+        )
+    record_stage(route, "inference", time.perf_counter() - started)
+    result["cost_usd"] = cost_usd
+    return result
+
+
 def effective_version(requested: str) -> str:
     return "v2" if ACTIVE_CHAOS_PROFILE == "v2_regression" else requested
 
@@ -482,11 +618,12 @@ async def ask(request: AskRequest):
     async with observe_request("/ask", version, request.question) as obs:
         raise_if_rate_limited()
 
-        documents, top_score = await retrieve_with_score(request.question)
+        question = redact(request.question)
+        documents, top_score = await traced_retrieve(question, "/ask")
         observe_documents(obs, documents, top_score)
 
-        prompt = construct_prompt(request.question, documents, version)
-        result = await infer(prompt, version)
+        prompt = traced_build_prompt(question, documents, version, "/ask")
+        result = await traced_infer(prompt, version, "/ask")
         apply_answer_faults(result)
         observe_result(obs, result)
 
@@ -508,11 +645,12 @@ async def rag(request: AskRequest):
     async with observe_request("/rag", version, request.question) as obs:
         raise_if_rate_limited()
 
-        documents, top_score = await retrieve_with_score(request.question)
+        question = redact(request.question)
+        documents, top_score = await traced_retrieve(question, "/rag")
         observe_documents(obs, documents, top_score)
 
-        prompt = construct_prompt(request.question, documents, version)
-        result = await infer(prompt, version)
+        prompt = traced_build_prompt(question, documents, version, "/rag")
+        result = await traced_infer(prompt, version, "/rag")
         apply_answer_faults(result)
         observe_result(obs, result)
 
@@ -551,11 +689,12 @@ async def agent(
     async with observe_request("/agent", version, request.question) as obs:
         raise_if_rate_limited()
 
-        documents, top_score = await retrieve_with_score(request.question)
+        question = redact(request.question)
+        documents, top_score = await traced_retrieve(question, "/agent")
         observe_documents(obs, documents, top_score)
 
-        prompt = construct_prompt(request.question, documents, version)
-        result = await infer(prompt, version)
+        prompt = traced_build_prompt(question, documents, version, "/agent")
+        result = await traced_infer(prompt, version, "/agent")
 
         tool_name, tool_payload = choose_tool(request)
         obs.tool_name = tool_name
