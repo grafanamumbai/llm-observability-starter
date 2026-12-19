@@ -1,0 +1,11 @@
+apiVersion: 1
+
+providers:
+  - name: "LLM Support"
+    type: file
+    disableDeletion: true
+    allowUiUpdates: false
+    updateIntervalSeconds: 30
+    options:
+      path: /otel-lgtm/dashboards-llm
+      foldersFromFilesStructure: false
