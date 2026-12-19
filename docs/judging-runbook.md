@@ -62,7 +62,6 @@ Ask the AI assistant connected to `mcp-grafana`:
 4. "Query Loki for the matching `llm_request_completed` WARN lines."
 5. "Explain the root cause from these."
 
-[mcp-triage-example.md](mcp-triage-example.md) has a full investigation done only through MCP.
 
 ## 5. Worked examples (live results)
 

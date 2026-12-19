@@ -110,9 +110,6 @@ python3 scripts/mcp_smoke.py                       # lists the ~90 tools
 python3 scripts/mcp_smoke.py list_datasources '{}'
 ```
 
-An example investigation done only through MCP is in
-[mcp-triage-example.md](mcp-triage-example.md).
-
 ## 9. Stop the stack
 
 When you finish the demo, stop the containers:
