@@ -2,6 +2,78 @@
 
 Date: 2026-12-19 · Status: draft for approval
 
+## Revision 2: robust detection (owner direction, 2026-12-19)
+
+The owner's direction: the starter kit's gaps are part of the challenge. Don't take
+them at face value; detect faults from how the app behaves. Everything is inside the
+app. **Where this section conflicts with the sections below, this section wins.**
+
+**R1. Detection never reads the fault switch.**
+- `llm_obs.chaos_profile` is removed from spans, logs, sampling and alerts.
+- A judge's "mystery fault" might not be one of the six profiles. Alerts and sampling
+  must catch it by its effects, not by its name.
+- `POST /admin/chaos` traces stay, as an audit trail an investigator can find.
+
+**R2. Answer quality comes from the content, not from fixed strings.**
+- Every answer gets a **grounding score**: the share of its content words and
+  numbers that appear in the context it was given (the retrieved documents plus the
+  MCP tool result).
+- The outcome is one of:
+  - `error`: status ≥ 400;
+  - `empty`: blank;
+  - `unanswered`: a deflection or refusal phrase, such as "could not find", "unable
+    to", "contact support" or "I don't know";
+  - `ungrounded`: grounding below a measured threshold;
+  - `ok`.
+- This catches a confident, off-topic or made-up answer. It no longer relies on
+  matching the mock's canned v2 text.
+- The grounding score is also a span attribute and a histogram, so drift is visible
+  before it crosses a threshold.
+
+**R3. Slowness is located to a stage.**
+- A per-stage histogram `llm_stage_duration_seconds{route, stage}`, with stage ∈
+  {retrieve, prompt, mcp, inference}.
+- A "pipeline stage slow" alert labels the stage, so `slow_rag` (or any other slow
+  step) names its root cause in the metric itself.
+
+**R4. Retry loops are detected as repeated identical calls.**
+- Each MCP call gets a fingerprint: a hash of the tool plus the sorted payload. Neither
+  is a metric label.
+- A request records `mcp.calls` and `mcp.duplicate_calls`.
+- The loop alert fires on either of these:
+  - a high average of calls per request;
+  - any duplicate calls.
+
+  Sampling keeps every trace with duplicates.
+
+**R5. Prompt regressions are compared against v1, for any non-v1 version.**
+- The regression rule compares every non-v1 version (`v2` or `other`) against v1, on:
+  - cost per request;
+  - tokens per request;
+  - non-ok ratio;
+  - p95 latency.
+- The v1 baseline comes from the same window when v1 traffic is present, and from an
+  hour earlier otherwise.
+- Sampling keeps every non-v1 trace.
+
+**R6. Wider PII coverage.**
+- Patterns also cover:
+  - phones written with spaces or brackets (`98765 43210`, `+91 98765 43210`,
+    `(202) 555-0147`);
+  - 12-digit Aadhaar-style IDs, replaced with `[REDACTED_ID]`.
+- The SDK's LangChain handler scrubs prompts, completions and tool input/output before
+  recording them.
+- Validation-error and exception paths are tested to leak no PII.
+- The regexes contain no lookarounds, so the collector (Go RE2) uses exactly the same patterns.
+
+**R7. Sampling savings are shown in spans and bytes.**
+- The collector's self-telemetry runs at `level: detailed`, which reports request sizes.
+- The before/after evidence reports both spans and bytes.
+
+**R8. Trace ↔ log correlation is proven both ways.**
+- Loki → Tempo via the derived field.
+- Tempo → Loki via the trace-to-logs link.
+
 ## Intent
 
 Build every mandatory Track 4 deliverable (`PROBLEM_STATEMENT.md`) into this repo and
