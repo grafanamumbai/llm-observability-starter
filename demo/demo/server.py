@@ -15,6 +15,7 @@ from opentelemetry import trace
 from llm_obs import configure
 
 from .mcp_tools import router as mcp_router
+from .observe import RequestObservation, observe_request
 from .quality import stems
 
 
@@ -437,45 +438,62 @@ async def health():
 # Ask endpoint
 # ---------------------------------------------------------
 
+GENERIC_ANSWER = "Your request has been processed. Please contact support."
+
+
+def effective_version(requested: str) -> str:
+    return "v2" if ACTIVE_CHAOS_PROFILE == "v2_regression" else requested
+
+
+def apply_answer_faults(result: dict[str, Any]) -> None:
+    """Chaos behaviour on the final answer (unchanged from the starter kit)."""
+    if ACTIVE_CHAOS_PROFILE == "silent_bad":
+        result["answer"] = ""
+    if ACTIVE_CHAOS_PROFILE == "v2_regression":
+        result["answer"] = GENERIC_ANSWER
+
+
+def raise_if_rate_limited() -> None:
+    if ACTIVE_CHAOS_PROFILE == "rate_limit":
+        raise HTTPException(status_code=429, detail="Simulated rate limit")
+
+
+def observe_result(obs: RequestObservation, result: dict[str, Any]) -> None:
+    obs.answer = result.get("answer")
+    obs.cost_usd = float(result.get("cost_usd", 0.0))
+    obs.input_tokens = int(result.get("input_tokens", result.get("tokens", 0)))
+    obs.output_tokens = int(result.get("output_tokens", 0))
+
+
+def observe_documents(
+    obs: RequestObservation, documents: list[dict[str, str]], top_score: float
+) -> None:
+    obs.documents_count = len(documents)
+    obs.top_score = top_score
+    obs.context = [document["content"] for document in documents]
+
+
 @app.post("/ask")
 async def ask(request: AskRequest):
     """Basic customer-support question endpoint."""
 
-    if ACTIVE_CHAOS_PROFILE == "rate_limit":
-        raise HTTPException(status_code=429, detail="Simulated rate limit")
+    version = effective_version(request.prompt_version)
 
-    effective_prompt_version = (
-        "v2" if ACTIVE_CHAOS_PROFILE == "v2_regression"
-        else request.prompt_version
-    )
+    async with observe_request("/ask", version, request.question) as obs:
+        raise_if_rate_limited()
 
-    # This is intentionally the only endpoint with a starter span.
-    with tracer.start_as_current_span("customer_support.ask") as span:
-        span.set_attribute("http.route", "/ask")
-        span.set_attribute("prompt.version", effective_prompt_version)
+        documents, top_score = await retrieve_with_score(request.question)
+        observe_documents(obs, documents, top_score)
 
-        documents = await retrieve(request.question)
-
-        prompt = construct_prompt(
-            request.question,
-            documents,
-            effective_prompt_version,
-        )
-
-        result = await infer(prompt, effective_prompt_version)
-
-        if ACTIVE_CHAOS_PROFILE == "silent_bad":
-            result["answer"] = ""
-
-        if ACTIVE_CHAOS_PROFILE == "v2_regression":
-            result["answer"] = (
-                "Your request has been processed. Please contact support."
-            )
+        prompt = construct_prompt(request.question, documents, version)
+        result = await infer(prompt, version)
+        apply_answer_faults(result)
+        observe_result(obs, result)
 
         return {
             **result,
             "retrieved_documents": len(documents),
-            "prompt_version": effective_prompt_version,
+            "prompt_version": version,
         }
 
 
@@ -485,110 +503,83 @@ async def ask(request: AskRequest):
 
 @app.post("/rag")
 async def rag(request: AskRequest):
-    if ACTIVE_CHAOS_PROFILE == "rate_limit":
-        raise HTTPException(status_code=429, detail="Simulated rate limit")
+    version = effective_version(request.prompt_version)
 
-    effective_prompt_version = (
-        "v2" if ACTIVE_CHAOS_PROFILE == "v2_regression"
-        else request.prompt_version
-    )
+    async with observe_request("/rag", version, request.question) as obs:
+        raise_if_rate_limited()
 
-    # TODO(attendee): Instrument retrieval and prompt construction.
-    documents = await retrieve(request.question)
+        documents, top_score = await retrieve_with_score(request.question)
+        observe_documents(obs, documents, top_score)
 
-    prompt = construct_prompt(
-        request.question,
-        documents,
-        effective_prompt_version,
-    )
+        prompt = construct_prompt(request.question, documents, version)
+        result = await infer(prompt, version)
+        apply_answer_faults(result)
+        observe_result(obs, result)
 
-    result = await infer(prompt, effective_prompt_version)
+        return {
+            **result,
+            "sources": [document["id"] for document in documents],
+            "prompt_version": version,
+        }
 
-    if ACTIVE_CHAOS_PROFILE == "v2_regression":
-        result["answer"] = (
-            "Your request has been processed. Please contact support."
-        )
 
-    if ACTIVE_CHAOS_PROFILE == "silent_bad":
-        result["answer"] = ""
-
-    return {
-        **result,
-        "sources": [document["id"] for document in documents],
-        "prompt_version": effective_prompt_version,
-    }
 # ---------------------------------------------------------
 # Agent endpoint
 # ---------------------------------------------------------
+
+def choose_tool(request: AgentRequest) -> tuple[str, dict[str, Any]]:
+    question_lower = request.question.lower()
+
+    if "price" in question_lower or "pricing" in question_lower:
+        return "lookup_pricing", {"tier": "pro"}
+    if "ticket" in question_lower or "escalat" in question_lower:
+        return "create_ticket", {
+            "customer_email": request.customer_email or request.email,
+            "issue": request.issue,
+            "priority": "normal",
+        }
+    return "lookup_policy", {"topic": request.question}
+
 
 @app.post("/agent")
 async def agent(
     request: AgentRequest,
     traceparent: str | None = Header(default=None),
 ):
-    if ACTIVE_CHAOS_PROFILE == "rate_limit":
-        raise HTTPException(status_code=429, detail="Simulated rate limit")
+    version = effective_version(request.prompt_version)
 
-    effective_prompt_version = (
-        "v2" if ACTIVE_CHAOS_PROFILE == "v2_regression"
-        else request.prompt_version
-    )
+    async with observe_request("/agent", version, request.question) as obs:
+        raise_if_rate_limited()
 
-    # TODO(attendee): Instrument the agent pipeline.
-    documents = await retrieve(request.question)
+        documents, top_score = await retrieve_with_score(request.question)
+        observe_documents(obs, documents, top_score)
 
-    prompt = construct_prompt(
-        request.question,
-        documents,
-        effective_prompt_version,
-    )
+        prompt = construct_prompt(request.question, documents, version)
+        result = await infer(prompt, version)
 
-    result = await infer(prompt, effective_prompt_version)
+        tool_name, tool_payload = choose_tool(request)
+        obs.tool_name = tool_name
+        tool_result = None
+        retry_count = 3 if ACTIVE_CHAOS_PROFILE == "mcp_retry_loop" else 1
 
-    question_lower = request.question.lower()
+        for _ in range(retry_count):
+            tool_result = await execute_mcp_tool(
+                tool_name,
+                tool_payload,
+                incoming_traceparent=traceparent,
+            )
+        obs.mcp_calls = retry_count
 
-    if "price" in question_lower or "pricing" in question_lower:
-        tool_name = "lookup_pricing"
-        tool_payload = {"tier": "pro"}
-    elif "ticket" in question_lower or "escalat" in question_lower:
-        tool_name = "create_ticket"
-        tool_payload = {
-            "customer_email": request.customer_email or request.email,
-            "issue": request.issue,
-            "priority": "normal",
+        apply_answer_faults(result)
+        observe_result(obs, result)
+
+        return {
+            **result,
+            "tool_name": tool_name,
+            "tool_result": tool_result,
+            "mcp_calls": retry_count,
+            "prompt_version": version,
         }
-    else:
-        tool_name = "lookup_policy"
-        tool_payload = {"topic": request.question}
-
-    tool_result = None
-
-    retry_count = (
-        3 if ACTIVE_CHAOS_PROFILE == "mcp_retry_loop" else 1
-    )
-
-    for _ in range(retry_count):
-        tool_result = await execute_mcp_tool(
-            tool_name,
-            tool_payload,
-            incoming_traceparent=traceparent,
-        )
-
-    if ACTIVE_CHAOS_PROFILE == "v2_regression":
-        result["answer"] = (
-            "Your request has been processed. Please contact support."
-        )
-
-    if ACTIVE_CHAOS_PROFILE == "silent_bad":
-        result["answer"] = ""
-
-    return {
-        **result,
-        "tool_name": tool_name,
-        "tool_result": tool_result,
-        "mcp_calls": retry_count,
-        "prompt_version": effective_prompt_version,
-    }
 
 
 # ---------------------------------------------------------
