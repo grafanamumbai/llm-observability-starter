@@ -556,7 +556,7 @@ async def test_traffic_questions_are_healthy(q, with_pii):
   - `GET /api/dashboards/uid/llm-support` returns 200.
   - Every Prometheus panel query, run through the proxy with `$__rate_interval` set to `1m`, returns a series. Panels 10, 13 and 19 may legitimately be 0 or partial while no fault is active.
   - Panel 15 TraceQL returns rows.
-  - `http://103.212.136.130:3000/d/llm-support` returns 200.
+  - `http://<vm-ip>:3000/d/llm-support` returns 200.
 - [ ] **Step 4:** Commit: `feat(grafana): provisioned LLM Support overview dashboard`.
 
 ### Task 10: Provisioned alert rules and the live fault matrix
